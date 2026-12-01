@@ -40,6 +40,8 @@ def add_data_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--audio-col", default=None, help="Audio-path column (name or index). Default: auto / 1")
     g.add_argument("--text-col", default=None, help="Transcript column (name or index). Default: auto / 2")
     g.add_argument("--duration-col", default=None, help="Optional duration (seconds) column; read from audio headers otherwise")
+    g.add_argument("--start-col", default=None, help="Optional segment start (s) column (auto: start/start_time/...)")
+    g.add_argument("--end-col", default=None, help="Optional segment end (s) column (auto: end/end_time/...)")
     g.add_argument("--audio-root", default=None, help="Base dir for relative audio paths (default: the manifest's dir)")
     g.add_argument("--header", choices=["auto", "yes", "no"], default="auto", help="Whether the TSV has a header row")
     g.add_argument("--io-threads", type=int, default=16, help="Threads for reading audio headers")
@@ -75,22 +77,32 @@ def cmd_prepare(args) -> int:
     from .data import audio_info, read_manifest, write_manifest
 
     segs = read_manifest(args.manifest, id_col=args.id_col, audio_col=args.audio_col, text_col=args.text_col,
-                         duration_col=args.duration_col, audio_root=args.audio_root, header=args.header)
+                         duration_col=args.duration_col, audio_root=args.audio_root, header=args.header,
+                         start_col=args.start_col, end_col=args.end_col)
 
-    def info(s):
+    def info(path):
         try:
-            return audio_info(s.audio)
+            return audio_info(path)
         except Exception:  # noqa: BLE001
             return None
 
+    # one header read per file (segments of the same recording share it)
+    files = sorted({s.audio for s in segs})
     with ThreadPoolExecutor(args.io_threads) as ex:
-        infos = list(tqdm(ex.map(info, segs, chunksize=64), total=len(segs), desc="Checking audio", mininterval=2))
+        finfo = dict(zip(files, tqdm(ex.map(info, files, chunksize=16), total=len(files), desc="Checking audio",
+                                     mininterval=2)))
     bad, sr_mismatch, multi_ch, empty_text, kept = [], 0, 0, 0, []
-    for s, inf in zip(segs, infos):
-        if inf is None:
+    for s in segs:
+        inf = finfo[s.audio]
+        if inf is None or (s.start is not None and s.start >= inf[0]):
             bad.append(s.id)
             continue
-        s.duration, sr, ch = inf
+        fdur, sr, ch = inf
+        if s.start is None:
+            s.duration = fdur
+        else:
+            s.end = min(s.end, fdur)
+            s.duration = s.end - s.start
         sr_mismatch += sr != 16000
         multi_ch += ch > 1
         if not (s.text or "").strip():

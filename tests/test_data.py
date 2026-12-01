@@ -129,3 +129,37 @@ def test_train_collator_padding(tiny):
     assert b["decoder_input_ids"].tolist() == [[4, 5, 7, 8, 9], [4, 5, 7, 2, 2]]
     assert b["labels"].tolist() == [[-100, 7, 8, 9, 3], [-100, 7, 3, -100, -100]]
     assert b["input_features"].shape[0] == 2 and b["attention_mask"].dtype.is_floating_point is False
+
+
+def test_segment_manifest_and_sliced_loading(tmp_path):
+    import soundfile as sf
+
+    from cohere_transcribe_ara_cli.data import AudioDataset
+
+    sr = 16000
+    sig = np.arange(3 * sr, dtype=np.float32) / (3 * sr)  # ramp -> slice position is checkable
+    sf.write(str(tmp_path / "long.wav"), sig, sr, subtype="FLOAT")
+    p = tmp_path / "seg.tsv"
+    _write(p, "id\tpath\tsentence\tstart\tend\n"
+              "s1\tlong.wav\tا\t0.50\t1.25\n"
+              "s2\tlong.wav\tب\t2.00\t3.40\n"   # end past the file end -> clipped
+              "s3\tlong.wav\tج\t5.00\t6.00\n")  # starts after the end -> unreadable
+    segs = read_manifest(str(p))
+    assert [s.start for s in segs] == [0.5, 2.0, 5.0]
+    assert segs[0].duration == pytest.approx(0.75)
+    bad = fill_durations(segs, num_threads=2, show_progress=False)
+    assert bad == ["s3"]
+    assert segs[1].end == pytest.approx(3.0) and segs[1].duration == pytest.approx(1.0)
+    segs = [s for s in segs if s.id not in bad]
+    out = tmp_path / "out.tsv"
+    write_manifest(str(out), segs)
+    again = read_manifest(str(out), header="yes")
+    assert [(s.start, s.end) for s in again] == [(0.5, 1.25), (2.0, 3.0)]
+
+    ds = AudioDataset(again, labels=[[1, 2], [3]])
+    a = ds[0]
+    assert a["audio"].shape[0] == int(0.75 * sr)
+    assert a["audio"][0] == pytest.approx(sig[int(0.5 * sr)])
+    assert a["labels"] == [1, 2] and ds[1]["labels"] == [3]
+    assert ds.path(1) == str(tmp_path / "long.wav")
+    np.testing.assert_allclose(load_audio(str(tmp_path / "long.wav"), start=2.0, end=3.0), sig[2 * sr:])

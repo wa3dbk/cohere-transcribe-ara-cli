@@ -27,6 +27,8 @@ ID_COLUMNS = ("id", "segment_id", "seg_id", "utt_id", "uttid", "utterance_id", "
 AUDIO_COLUMNS = ("path", "audio", "audio_path", "audio_filepath", "wav", "wav_path", "file", "filename", "audio_file")
 TEXT_COLUMNS = ("sentence", "text", "transcript", "transcription", "normalized_text", "ref", "reference")
 DURATION_COLUMNS = ("duration", "dur", "duration_s", "duration_sec", "seconds")
+START_COLUMNS = ("start", "start_time", "begin", "offset", "start_s")
+END_COLUMNS = ("end", "end_time", "stop", "end_s")
 
 
 @dataclass
@@ -35,6 +37,8 @@ class Segment:
     audio: str
     text: str | None = None
     duration: float | None = None
+    start: float | None = None  # seconds; segment of a longer recording when set (with ``end``)
+    end: float | None = None
 
 
 # --------------------------------------------------------------------------------------
@@ -61,7 +65,7 @@ def _resolve_col(spec: str | None, header: list[str] | None, candidates: Sequenc
 
 
 def _looks_like_header(fields: list[str]) -> bool:
-    known = set(ID_COLUMNS + AUDIO_COLUMNS + TEXT_COLUMNS + DURATION_COLUMNS + ("client_id",))
+    known = set(ID_COLUMNS + AUDIO_COLUMNS + TEXT_COLUMNS + DURATION_COLUMNS + START_COLUMNS + END_COLUMNS + ("client_id",))
     return any(f.strip().lower() in known for f in fields)
 
 
@@ -74,12 +78,17 @@ def read_manifest(
     audio_root: str | None = None,
     header: str = "auto",
     require_text: bool = False,
+    start_col: str | None = None,
+    end_col: str | None = None,
 ) -> list[Segment]:
     """Read a TSV manifest.
 
     Without a header, columns default to: 0=id, 1=audio path, 2=transcript (optional), 3=duration (only
     used when --duration-col is given). With a header, common Common Voice / NeMo style names are detected.
     Relative audio paths are resolved against ``audio_root`` (or the manifest's directory).
+
+    Optional ``start``/``end`` columns (seconds) make each row a segment of a longer recording; the duration
+    then defaults to ``end - start`` and only that slice of the file is read.
     """
     root = audio_root if audio_root is not None else os.path.dirname(os.path.abspath(path))
     with open(path, encoding="utf-8-sig", newline="") as f:
@@ -101,17 +110,24 @@ def read_manifest(
     i_id = _resolve_col(id_col, hdr, ID_COLUMNS, 0)
     i_text = _resolve_col(text_col, hdr, TEXT_COLUMNS, 2)
     i_dur = _resolve_col(duration_col, hdr, DURATION_COLUMNS, None)
+    i_start = _resolve_col(start_col, hdr, START_COLUMNS, None)
+    i_end = _resolve_col(end_col, hdr, END_COLUMNS, None)
+    if (i_start is None) != (i_end is None):
+        raise ValueError("Segment manifests need both a start and an end column")
 
     segments: list[Segment] = []
     seen: set[str] = set()
+    paths: dict[str, str] = {}  # intern resolved paths (many segments share one recording)
     skipped = 0
     for lineno, r in enumerate(body, start=2 if has_header else 1):
         if i_audio >= len(r):
             skipped += 1
             continue
-        audio = r[i_audio].strip()
-        if not os.path.isabs(audio):
-            audio = os.path.abspath(os.path.join(root, audio))
+        raw = r[i_audio].strip()
+        audio = paths.get(raw)
+        if audio is None:
+            audio = raw if os.path.isabs(raw) else os.path.abspath(os.path.join(root, raw))
+            paths[raw] = audio
         uid = r[i_id].strip() if (i_id is not None and i_id < len(r)) else os.path.splitext(os.path.basename(audio))[0]
         text = r[i_text].strip() if (i_text is not None and i_text < len(r)) else None
         if require_text and text is None:
@@ -123,27 +139,43 @@ def read_manifest(
                 dur = float(r[i_dur])
             except ValueError:
                 dur = None
+        start = end = None
+        if i_start is not None:
+            try:
+                start, end = float(r[i_start]), float(r[i_end])
+            except (ValueError, IndexError):
+                skipped += 1
+                continue
+            if end <= start:
+                skipped += 1
+                continue
+            if dur is None:
+                dur = end - start
         if uid in seen:
             raise ValueError(f"Duplicate segment id {uid!r} at line {lineno} of {path}")
         seen.add(uid)
-        segments.append(Segment(uid, audio, text, dur))
+        segments.append(Segment(uid, audio, text, dur, start, end))
     if skipped:
         logger.warning("Skipped %d malformed/incomplete rows in %s", skipped, path)
     logger.info(
-        "Read %d segments from %s (header=%s, id=%s, audio=%s, text=%s, duration=%s)",
-        len(segments), path, has_header, i_id, i_audio, i_text, i_dur,
+        "Read %d segments from %s (header=%s, id=%s, audio=%s, text=%s, duration=%s, start/end=%s/%s)",
+        len(segments), path, has_header, i_id, i_audio, i_text, i_dur, i_start, i_end,
     )
     return segments
 
 
 def write_manifest(path: str, segments: Sequence[Segment]) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    with_times = any(s.start is not None for s in segments)
     with open(path, "w", encoding="utf-8") as f:
-        f.write("id\tpath\tsentence\tduration\n")
+        f.write("id\tpath\tsentence\tduration" + ("\tstart\tend" if with_times else "") + "\n")
         for s in segments:
             text = (s.text or "").replace("\t", " ").replace("\n", " ")
             dur = f"{s.duration:.3f}" if s.duration is not None else ""
-            f.write(f"{s.id}\t{s.audio}\t{text}\t{dur}\n")
+            line = f"{s.id}\t{s.audio}\t{text}\t{dur}"
+            if with_times:
+                line += f"\t{s.start:.3f}\t{s.end:.3f}" if s.start is not None else "\t\t"
+            f.write(line + "\n")
 
 
 # --------------------------------------------------------------------------------------
@@ -155,9 +187,19 @@ def audio_info(path: str) -> tuple[float, int, int]:
     return info.frames / float(info.samplerate), int(info.samplerate), int(info.channels)
 
 
-def load_audio(path: str, target_sr: int = SAMPLE_RATE) -> np.ndarray:
-    """Load mono float32 audio at ``target_sr`` (downmix + resample if needed)."""
-    data, sr = sf.read(path, dtype="float32", always_2d=True)
+def load_audio(path: str, target_sr: int = SAMPLE_RATE, start: float | None = None, end: float | None = None) -> np.ndarray:
+    """Load mono float32 audio at ``target_sr`` (downmix + resample if needed); optionally only [start, end) s."""
+    if start is None:
+        data, sr = sf.read(path, dtype="float32", always_2d=True)
+    else:
+        with sf.SoundFile(path) as f:
+            sr = f.samplerate
+            a = max(0, int(round(start * sr)))
+            b = min(f.frames, int(round(end * sr))) if end is not None else f.frames
+            if b <= a:
+                raise ValueError(f"empty slice [{start}, {end}] of {path} ({f.frames / sr:.2f} s)")
+            f.seek(a)
+            data = f.read(b - a, dtype="float32", always_2d=True)
     data = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
     if sr != target_sr:
         import librosa
@@ -166,12 +208,49 @@ def load_audio(path: str, target_sr: int = SAMPLE_RATE) -> np.ndarray:
     return np.ascontiguousarray(data, dtype=np.float32)
 
 
-def fill_durations(segments: list[Segment], num_threads: int = 16, show_progress: bool = True) -> list[str]:
-    """Fill missing durations in-place by reading file headers in parallel. Returns ids of unreadable files."""
-    todo = [s for s in segments if s.duration is None]
-    if not todo:
+def check_segment_recordings(segments: list[Segment], num_threads: int = 16, show_progress: bool = True) -> list[str]:
+    """For segments of longer recordings: read each recording's header once; return ids of segments whose file is
+    unreadable or which start past the end of the file (an ``end`` slightly past the file end is clipped)."""
+    seg_list = [s for s in segments if s.start is not None]
+    if not seg_list:
         return []
-    bad: list[str] = []
+    files = sorted({s.audio for s in seg_list})
+
+    def _dur(p: str):
+        try:
+            return audio_info(p)[0]
+        except Exception:  # noqa: BLE001
+            return None
+
+    with ThreadPoolExecutor(max_workers=max(1, num_threads)) as ex:
+        it = ex.map(_dur, files, chunksize=16)
+        if show_progress:
+            from tqdm import tqdm
+
+            it = tqdm(it, total=len(files), desc="Reading recording headers", unit="file", mininterval=2.0)
+        fdur = dict(zip(files, it))
+    nbad_files = sum(d is None for d in fdur.values())
+    bad = []
+    for s in seg_list:
+        d = fdur[s.audio]
+        if d is None or s.start >= d - 0.05:
+            bad.append(s.id)
+        elif s.end > d:
+            s.end = d
+            s.duration = d - s.start
+    if nbad_files:
+        logger.warning("%d/%d recordings are unreadable", nbad_files, len(files))
+    return bad
+
+
+def fill_durations(segments: list[Segment], num_threads: int = 16, show_progress: bool = True) -> list[str]:
+    """Fill missing durations in-place by reading file headers in parallel. Returns ids of unreadable files.
+
+    Segments of longer recordings (start/end set) are checked once per recording instead."""
+    bad: list[str] = check_segment_recordings(segments, num_threads, show_progress)
+    todo = [s for s in segments if s.duration is None and s.start is None]
+    if not todo:
+        return bad
 
     def _one(seg: Segment):
         try:
@@ -197,24 +276,48 @@ def fill_durations(segments: list[Segment], num_threads: int = 16, show_progress
 # Datasets
 # --------------------------------------------------------------------------------------
 class AudioDataset(Dataset):
-    """Loads raw audio for a list of segments; errors are returned, not raised (so a bad file doesn't kill a run)."""
+    """Loads raw audio for a list of segments; errors are returned, not raised (so a bad file doesn't kill a run).
+
+    Segment metadata and labels are stored in a few numpy arrays rather than millions of Python objects: DataLoader
+    workers are forked, and touching Python objects (refcounts) would gradually copy the whole dataset into every
+    worker's memory.
+    """
 
     def __init__(self, segments: Sequence[Segment], labels: Sequence[list[int]] | None = None):
-        self.segments = segments
-        self.labels = labels
+        files: dict[str, int] = {}
+        self.file_idx = np.array([files.setdefault(s.audio, len(files)) for s in segments], dtype=np.int64)
+        # all file names in one bytes blob + offsets, so workers don't touch per-file Python objects
+        enc = [f.encode("utf-8") for f in files]
+        self._file_blob = b"".join(enc)
+        self._file_offs = np.concatenate([[0], np.cumsum([len(e) for e in enc], dtype=np.int64)]).astype(np.int64)
+        self.start = np.array([np.nan if s.start is None else s.start for s in segments], dtype=np.float64)
+        self.end = np.array([np.nan if s.end is None else s.end for s in segments], dtype=np.float64)
+        self.n = len(segments)
+        self.has_labels = labels is not None
+        if labels is not None:
+            lens = np.fromiter((len(t) for t in labels), dtype=np.int64, count=len(labels))
+            self.lab_offs = np.concatenate([[0], np.cumsum(lens)])
+            self.lab_flat = np.fromiter((x for t in labels for x in t), dtype=np.int32, count=int(lens.sum()))
 
     def __len__(self) -> int:
-        return len(self.segments)
+        return self.n
+
+    def path(self, idx: int) -> str:
+        fi = self.file_idx[idx]
+        return self._file_blob[self._file_offs[fi] : self._file_offs[fi + 1]].decode("utf-8")
 
     def __getitem__(self, idx: int) -> dict:
-        seg = self.segments[idx]
         item: dict = {"idx": idx}
+        st, en = self.start[idx], self.end[idx]
         try:
-            item["audio"] = load_audio(seg.audio)
+            if np.isnan(st):
+                item["audio"] = load_audio(self.path(idx))
+            else:
+                item["audio"] = load_audio(self.path(idx), start=float(st), end=float(en))
         except Exception as e:  # noqa: BLE001
             item["error"] = f"{type(e).__name__}: {e}"
-        if self.labels is not None:
-            item["labels"] = self.labels[idx]
+        if self.has_labels:
+            item["labels"] = self.lab_flat[self.lab_offs[idx] : self.lab_offs[idx + 1]].tolist()
         return item
 
 

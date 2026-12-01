@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import logging
 import math
@@ -59,7 +60,8 @@ def prepare_split(accelerator, args, name: str, manifest: str) -> list[Segment]:
     if accelerator.is_main_process and (args.refresh_data_cache or not os.path.exists(cache)):
         segs = read_manifest(
             manifest, id_col=args.id_col, audio_col=args.audio_col, text_col=args.text_col,
-            duration_col=args.duration_col, audio_root=args.audio_root, header=args.header, require_text=True,
+            duration_col=args.duration_col, audio_root=args.audio_root, header=args.header,
+            start_col=args.start_col, end_col=args.end_col, require_text=True,
         )
         bad = set(fill_durations(segs, num_threads=args.io_threads))
         if bad:
@@ -354,7 +356,10 @@ def run_train(args) -> dict | None:
         prefetch_factor=args.prefetch_factor if args.num_workers > 0 else None,
         persistent_workers=args.num_workers > 0,
     )
-    train_loader = DataLoader(AudioDataset(train_segs, train_ids), batch_sampler=sampler, collate_fn=collator, **loader_kw)
+    train_dataset = AudioDataset(train_segs, train_ids)
+    n_train = len(train_segs)
+    del train_segs, train_ids  # compact copies live in train_dataset
+    train_loader = DataLoader(train_dataset, batch_sampler=sampler, collate_fn=collator, **loader_kw)
 
     valid_loader = dev_decode = None
     if args.valid_manifest:
@@ -381,6 +386,11 @@ def run_train(args) -> dict | None:
     if accelerator.is_main_process:
         with open(os.path.join(args.exp_dir, "data", "stats.json"), "w") as f:
             json.dump(data_stats, f, indent=2)
+    logger.info("Training on %d utterances", n_train)
+    # Forked DataLoader workers: move the existing objects out of the GC's reach so that collections in the workers
+    # don't write to (and copy) the parent's pages.
+    gc.collect()
+    gc.freeze()
 
     # ---------------- optimization
     optimizer = build_optimizer(model, args)

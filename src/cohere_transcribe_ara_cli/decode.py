@@ -149,6 +149,7 @@ def run_decode(args) -> dict | None:
     segments = read_manifest(
         args.manifest, id_col=args.id_col, audio_col=args.audio_col, text_col=args.text_col,
         duration_col=args.duration_col, audio_root=args.audio_root, header=args.header,
+        start_col=args.start_col, end_col=args.end_col,
     )
     if args.limit:
         segments = segments[: args.limit]
