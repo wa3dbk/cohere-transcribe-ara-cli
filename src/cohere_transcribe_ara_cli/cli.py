@@ -368,6 +368,8 @@ def build_parser() -> argparse.ArgumentParser:
     g = sp.add_argument_group("what to train")
     g.add_argument("--freeze-encoder", action="store_true", help="Train the decoder only")
     g.add_argument("--freeze-encoder-layers", type=int, default=0, help="Freeze subsampling + first N encoder layers")
+    g.add_argument("--frozen-dtype", choices=["bf16", "fp16", "fp32"], default="bf16",
+                   help="Storage dtype of frozen (non-LoRA) weight matrices; bf16 halves their memory")
     g.add_argument("--lora", action="store_true", help="LoRA fine-tuning (peft)")
     g.add_argument("--lora-r", type=int, default=32)
     g.add_argument("--lora-alpha", type=int, default=64)

@@ -12,6 +12,7 @@ import random
 import re
 import shutil
 import time
+import types
 
 import torch
 import torch.nn.functional as F
@@ -123,16 +124,32 @@ def build_model(args, kw):
     logger.info("Loading model weights in %s", load_dtype)
     model = load_model(args.model, dtype=load_dtype, attn_implementation=args.attn_implementation, config=config, **kw)
 
+    frozen_modules = []
     if args.freeze_encoder:
-        for p in model.model.encoder.parameters():
-            p.requires_grad_(False)
+        frozen_modules = [model.model.encoder]
     elif args.freeze_encoder_layers > 0:
         enc_mod = model.model.encoder
-        for p in enc_mod.subsampling.parameters():
+        frozen_modules = [enc_mod.subsampling, *enc_mod.layers[: args.freeze_encoder_layers]]
+    for m in frozen_modules:
+        for p in m.parameters():
             p.requires_grad_(False)
-        for layer in enc_mod.layers[: args.freeze_encoder_layers]:
-            for p in layer.parameters():
-                p.requires_grad_(False)
+        _pin_eval(m)
+    if frozen_modules and args.frozen_dtype != "fp32" and not args.lora:
+        # Frozen matrices don't need fp32 masters: store them in bf16/fp16 (autocast runs them in that dtype anyway).
+        # Norm parameters/buffers (1-D) stay fp32.
+        fdtype = {"bf16": torch.bfloat16, "fp16": torch.float16}[args.frozen_dtype]
+        n = 0
+        for m in frozen_modules:
+            for p in m.parameters():
+                if p.ndim >= 2:
+                    p.data = p.data.to(fdtype)
+                    n += p.numel()
+        logger.info("Stored %.1fM frozen parameters in %s", n / 1e6, args.frozen_dtype)
+    if args.lora:
+        # Base weights are frozen with LoRA: keep BatchNorm running statistics fixed too.
+        for m in model.modules():
+            if isinstance(m, torch.nn.modules.batchnorm._BatchNorm):
+                _pin_eval(m)
 
     if args.gradient_checkpointing:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -151,6 +168,17 @@ def build_model(args, kw):
         if args.gradient_checkpointing:
             model.enable_input_require_grads()
     return model
+
+
+def _pin_eval(module: torch.nn.Module) -> None:
+    """Keep a (frozen) module in eval mode even when model.train() is called: no BatchNorm running-stat updates,
+    no dropout."""
+
+    def _train(self, mode: bool = True):
+        return torch.nn.Module.train(self, False)
+
+    module.train = types.MethodType(_train, module)
+    module.eval()
 
 
 def build_optimizer(model, args):
