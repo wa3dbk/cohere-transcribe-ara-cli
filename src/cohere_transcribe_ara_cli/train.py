@@ -344,7 +344,8 @@ def run_train(args) -> dict | None:
         fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         logging.getLogger().addHandler(fh)
         with open(os.path.join(args.exp_dir, "train_args.json"), "w") as f:
-            json.dump({k: v for k, v in vars(args).items() if k != "func"}, f, indent=2, default=str)
+            json.dump({k: ("<redacted>" if k == "hf_token" and v else v) for k, v in vars(args).items() if k != "func"},
+                      f, indent=2, default=str)
     set_seed(args.seed)
     logger.info("Accelerator: %s, processes=%d, mixed_precision=%s", accelerator.distributed_type,
                 accelerator.num_processes, accelerator.mixed_precision)
@@ -466,7 +467,8 @@ def run_train(args) -> dict | None:
         if valid_loader is None:
             return False
         t = time.time()
-        res = validate(accelerator, model, valid_loader, dev_decode, tr, args, normalizer)
+        with accelerator.autocast():  # the unwrapped model used in validate() has no autocast wrapper
+            res = validate(accelerator, model, valid_loader, dev_decode, tr, args, normalizer)
         res.update(step=tstate["global_step"], epoch=tstate["epoch"], tag=tag)
         msg = " ".join(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}" for k, v in res.items())
         logger.info("Validation (%s) %s [%.0fs]", tag, msg, time.time() - t)
@@ -497,6 +499,8 @@ def run_train(args) -> dict | None:
     log_tok = torch.zeros((), device=accelerator.device, dtype=torch.float64)
     log_audio = 0.0
     t_log = time.time()
+    n_oom = 0
+    group_failed = False
     start_epoch = tstate["epoch"]
     while not stop and tstate["epoch"] < args.num_epochs:
         epoch = tstate["epoch"]
@@ -521,24 +525,45 @@ def run_train(args) -> dict | None:
                 last_good = batch
             sync = micro == args.grad_accum or batch_i == n_batches
             ctx = contextlib.nullcontext() if sync else accelerator.no_sync(model)
-            with ctx:
-                dev = accelerator.device
-                feats = batch["input_features"].to(dev, non_blocking=True)
-                amask = batch["attention_mask"].to(dev, non_blocking=True)
-                labels = batch["labels"].to(dev, non_blocking=True)
-                if args.spec_augment:
-                    feats = spec_augment(feats, amask, args.freq_masks, args.freq_mask_width, args.time_masks,
-                                         args.time_mask_ratio, args.max_time_mask_width)
-                out = model(input_features=feats, attention_mask=amask,
-                            decoder_input_ids=batch["decoder_input_ids"].to(dev, non_blocking=True), use_cache=False)
-                logits = out.logits.float()
-                loss_sum = F.cross_entropy(logits.view(-1, logits.size(-1)), labels.view(-1), ignore_index=-100,
-                                           reduction="sum", label_smoothing=args.label_smoothing)
-                ntok = (labels != -100).sum()
-                loss = loss_sum / ntok.clamp(min=1) / args.grad_accum
-                if dummy:
-                    loss = loss * 0.0
-                accelerator.backward(loss)
+            try:
+                with ctx:
+                    dev = accelerator.device
+                    feats = batch["input_features"].to(dev, non_blocking=True)
+                    amask = batch["attention_mask"].to(dev, non_blocking=True)
+                    labels = batch["labels"].to(dev, non_blocking=True)
+                    if args.spec_augment:
+                        feats = spec_augment(feats, amask, args.freq_masks, args.freq_mask_width, args.time_masks,
+                                             args.time_mask_ratio, args.max_time_mask_width)
+                    out = model(input_features=feats, attention_mask=amask,
+                                decoder_input_ids=batch["decoder_input_ids"].to(dev, non_blocking=True), use_cache=False)
+                    logits = out.logits.float()
+                    loss_sum = F.cross_entropy(logits.view(-1, logits.size(-1)), labels.view(-1), ignore_index=-100,
+                                               reduction="sum", label_smoothing=args.label_smoothing)
+                    ntok = (labels != -100).sum()
+                    loss = loss_sum / ntok.clamp(min=1) / args.grad_accum
+                    if dummy:
+                        loss = loss * 0.0
+                    accelerator.backward(loss)
+            except torch.OutOfMemoryError:
+                # Single process only (skipping on one DDP rank would desynchronise the ranks): drop the whole
+                # accumulation group this batch belongs to (its gradients may be partial).
+                if accelerator.num_processes > 1:
+                    raise
+                out = logits = loss = loss_sum = feats = None
+                optimizer.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+                n_oom += 1
+                group_failed = True
+                logger.warning("CUDA OOM on a batch of %d utts / %.0f s audio (%d so far): skipping its update",
+                               len(batch["indices"]), batch["audio_seconds"], n_oom)
+                if n_oom > max(100, tstate["global_step"] // 100):
+                    raise
+            if group_failed:
+                if sync:
+                    optimizer.zero_grad(set_to_none=True)
+                    micro = 0
+                    group_failed = False
+                continue
             if not dummy:
                 log_loss += loss_sum.detach().double()
                 log_tok += ntok.double()
