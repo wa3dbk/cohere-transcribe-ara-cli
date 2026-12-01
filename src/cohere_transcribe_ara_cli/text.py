@@ -118,3 +118,28 @@ def get_normalizer(name: str) -> Callable[[str], str]:
         raise ValueError(f"Unknown normalizer {name!r}; choose from {sorted(PRESETS)}")
     cfg = PRESETS[name]
     return lambda s: normalize_text(s, cfg)
+
+
+def collapse_repeats(text: str, max_repeats: int, max_ngram: int = 4) -> str:
+    """Cut runs of an n-gram (n <= max_ngram words) repeated more than ``max_repeats`` times in a row down to
+    ``max_repeats`` copies.  Removes the decoder's runaway loops ("لا لا لا لا ...") while keeping short genuine
+    repetitions.  ``max_repeats <= 0`` returns the text unchanged."""
+    if max_repeats <= 0:
+        return text
+    words = text.split()
+    changed = True
+    while changed:
+        changed = False
+        for n in range(1, max_ngram + 1):
+            i = 0
+            while i + n * (max_repeats + 1) <= len(words):
+                pat = words[i:i + n]
+                j, reps = i + n, 1
+                while words[j:j + n] == pat:
+                    j += n
+                    reps += 1
+                if reps > max_repeats:
+                    del words[i + n * max_repeats:j]
+                    changed = True
+                i += 1
+    return " ".join(words)

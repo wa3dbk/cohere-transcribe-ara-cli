@@ -244,6 +244,10 @@ def run_decode(args) -> dict | None:
 
 def finalize(args, segments: list[Segment], part_dir: str) -> dict:
     hyps = _load_done(part_dir)
+    if getattr(args, "collapse_repeats", 0) > 0:
+        from .text import collapse_repeats
+
+        hyps = {k: collapse_repeats(v, args.collapse_repeats) for k, v in hyps.items()}
     missing = [s.id for s in segments if s.id not in hyps]
     if missing:
         logger.warning("%d segments have no hypothesis (e.g. %s)", len(missing), missing[:5])

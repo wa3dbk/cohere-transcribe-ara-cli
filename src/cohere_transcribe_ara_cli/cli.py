@@ -290,6 +290,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--length-penalty", type=float, default=1.0)
     g.add_argument("--repetition-penalty", type=float, default=1.0)
     g.add_argument("--no-repeat-ngram-size", type=int, default=0)
+    g.add_argument("--collapse-repeats", type=int, default=0,
+                   help="Post-process: cut any n-gram (n<=4) repeated more than N times in a row to N copies; 0 = off")
     g.add_argument("--max-new-tokens", type=int, default=448)
     g.add_argument("--tokens-per-second", type=float, default=20.0,
                    help="Cap new tokens at 16 + rate x longest-duration in the batch (limits runaway loops); 0 disables")
